@@ -29,9 +29,9 @@ DEFAULT_HORIZON_MINUTES = 10   # minutes ahead to predict
 
 # Rolling window sizes (in minutes = rows at 1-min resolution)
 WINDOWS = {
-    "15min": 15,
-    "30min": 30,
-    "60min": 60,
+    "15min":  15,
+    "30min":  30,
+    "60min":  60,
     "120min": 120,
 }
 
@@ -107,16 +107,28 @@ def create_targets(
 
 
 def _add_targets_for_patient(df: pd.DataFrame, horizon: int) -> pd.DataFrame:
-    """Add target columns to a single patient's DataFrame."""
-    future_glucose = df["glucose"].shift(-horizon)
+    """
+    Add target columns to a single patient's DataFrame.
 
-    df["will_hypo"] = (future_glucose < HYPO_THRESHOLD).astype(int)
-    df["will_hyper"] = (future_glucose > HYPER_THRESHOLD).astype(int)
+    Uses the MINIMUM glucose over the next `horizon` minutes for hypo detection
+    and MAXIMUM for hyper — this is more clinically meaningful than checking only
+    at exactly t+horizon. A brief dip at t+5 that recovers by t+10 is still a
+    real hypoglycemic event and should be labeled as such.
+    """
+    # Stack shifted glucose for all offsets 1..horizon in one concat
+    future_cols = [df["glucose"].shift(-i) for i in range(1, horizon + 1)]
+    future_df = pd.concat(future_cols, axis=1)
 
-    # Target: 0=normal, 1=hypo ahead, 2=hyper ahead
+    future_min = future_df.min(axis=1)   # worst-case low across the window
+    future_max = future_df.max(axis=1)   # worst-case high across the window
+
+    df["will_hypo"]  = (future_min < HYPO_THRESHOLD).astype(int)
+    df["will_hyper"] = (future_max > HYPER_THRESHOLD).astype(int)
+
+    # Target: 0=normal, 1=hypo ahead, 2=hyper ahead (hypo takes priority if both)
     df["target"] = 0
-    df.loc[df["will_hypo"] == 1, "target"] = 1
     df.loc[df["will_hyper"] == 1, "target"] = 2
+    df.loc[df["will_hypo"]  == 1, "target"] = 1   # hypo overrides hyper
 
     # Only train on rows where current glucose is in normal range
     df["is_predictive"] = df["glucose"].between(HYPO_THRESHOLD, HYPER_THRESHOLD).astype(int)
@@ -144,7 +156,7 @@ def _add_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _add_glucose_features(df: pd.DataFrame) -> pd.DataFrame:
-    """~25 glucose-based features."""
+    """~45 glucose-based features including extrapolation, margin, and rolling min signals."""
     g = df["glucose"]
 
     # Rolling means
@@ -154,6 +166,11 @@ def _add_glucose_features(df: pd.DataFrame) -> pd.DataFrame:
     # Rolling std (volatility)
     for name, w in [("15min", 15), ("30min", 30)]:
         df[f"glucose_std_{name}"] = g.rolling(w, min_periods=max(1, w // 2)).std()
+
+    # Rolling min/max — critical: if glucose already dipped low, risk is real
+    for name, w in [("15min", 15), ("30min", 30), ("60min", 60)]:
+        df[f"glucose_min_{name}"] = g.rolling(w, min_periods=max(1, w // 2)).min()
+        df[f"glucose_max_{name}"] = g.rolling(w, min_periods=max(1, w // 2)).max()
 
     # Coefficient of variation
     for name, w in [("15min", 15), ("30min", 30)]:
@@ -173,6 +190,10 @@ def _add_glucose_features(df: pd.DataFrame) -> pd.DataFrame:
     # Jerk (third derivative)
     df["glucose_jerk"] = df["glucose_acceleration"].diff(1)
 
+    # Raw lags — give the model direct trajectory history
+    for lag in [5, 10, 15, 30]:
+        df[f"glucose_lag_{lag}"] = g.shift(lag)
+
     # Rate of change over windows
     for name, w in [("15min", 15), ("30min", 30), ("60min", 60)]:
         df[f"glucose_roc_{name}"] = (g - g.shift(w)) / w
@@ -180,6 +201,56 @@ def _add_glucose_features(df: pd.DataFrame) -> pd.DataFrame:
     # Distance from current to past values
     for name, w in [("15min", 15), ("30min", 30), ("60min", 60)]:
         df[f"glucose_dist_{name}"] = (g - g.shift(w)).abs()
+
+    # Linear extrapolation: current + velocity * horizon
+    # This is the strongest predictive signal — directly estimates future glucose
+    vel = df["glucose_velocity"]
+    accel = df["glucose_acceleration"].fillna(0)
+    df["glucose_extrap_5"]  = g + vel * 5
+    df["glucose_extrap_10"] = g + vel * 10                     # matches prediction horizon
+    df["glucose_extrap_15"] = g + vel * 15
+    # Second-order extrapolation (with acceleration)
+    df["glucose_extrap_10_accel"] = g + vel * 10 + 0.5 * accel * 100
+
+    # Margin to thresholds — how far from danger zone
+    df["margin_to_hypo"]  = g - HYPO_THRESHOLD          # negative → already hypo
+    df["margin_to_hyper"] = HYPER_THRESHOLD - g          # negative → already hyper
+    df["extrap_margin_to_hypo"]  = df["glucose_extrap_10"] - HYPO_THRESHOLD
+    df["extrap_margin_to_hyper"] = HYPER_THRESHOLD - df["glucose_extrap_10"]
+
+    # Minutes to threshold at current velocity (clipped to 60)
+    safe_vel_down = vel.clip(upper=-0.01)   # only when declining
+    safe_vel_up   = vel.clip(lower=0.01)    # only when rising
+    df["minutes_to_hypo"]  = ((g - HYPO_THRESHOLD) / (-safe_vel_down)).clip(0, 60)
+    df["minutes_to_hyper"] = ((HYPER_THRESHOLD - g) / safe_vel_up).clip(0, 60)
+    # Set to 60 when velocity doesn't point toward threshold
+    df.loc[vel >= 0, "minutes_to_hypo"]  = 60.0
+    df.loc[vel <= 0, "minutes_to_hyper"] = 60.0
+
+    # Direct prediction flags from extrapolation
+    df["extrap_will_hypo"]  = (df["glucose_extrap_10"] < HYPO_THRESHOLD).astype(int)
+    df["extrap_will_hyper"] = (df["glucose_extrap_10"] > HYPER_THRESHOLD).astype(int)
+
+    # Extrapolation confidence — how far past the threshold (0 if not crossing)
+    df["extrap_confidence_hypo"]  = (HYPO_THRESHOLD  - df["glucose_extrap_10"]).clip(lower=0)
+    df["extrap_confidence_hyper"] = (df["glucose_extrap_10"] - HYPER_THRESHOLD).clip(lower=0)
+
+    # Multi-horizon agreement — all 3 extrapolations agree on danger
+    df["extrap_multi_agree_hypo"]  = (
+        (df["glucose_extrap_5"]  < HYPO_THRESHOLD + 5) &
+        (df["glucose_extrap_10"] < HYPO_THRESHOLD) &
+        (df["glucose_extrap_15"] < HYPO_THRESHOLD - 5)
+    ).astype(int)
+    df["extrap_multi_agree_hyper"] = (
+        (df["glucose_extrap_5"]  > HYPER_THRESHOLD - 5) &
+        (df["glucose_extrap_10"] > HYPER_THRESHOLD) &
+        (df["glucose_extrap_15"] > HYPER_THRESHOLD + 5)
+    ).astype(int)
+
+    # Rolling min proximity — if glucose recently dipped near threshold it's high risk
+    df["glucose_min_15min_near_hypo"]  = (df["glucose_min_15min"] < CAUTION_LOW).astype(int)
+    df["glucose_min_30min_near_hypo"]  = (df["glucose_min_30min"] < CAUTION_LOW + 5).astype(int)
+    df["glucose_max_15min_near_hyper"] = (df["glucose_max_15min"] > CAUTION_HIGH).astype(int)
 
     # Consecutive direction
     diff1 = g.diff(1)
@@ -197,13 +268,13 @@ def _add_glucose_features(df: pd.DataFrame) -> pd.DataFrame:
     # Risk indicators (binary flags)
     df["glucose_low_range"] = (g < CAUTION_LOW).astype(int)
     df["glucose_moderately_low"] = g.between(HYPO_THRESHOLD, CAUTION_LOW).astype(int)
-    df["glucose_dropping_fast"] = (df["glucose_velocity"] < -2.0).astype(int)
-    df["glucose_dropping_moderate"] = df["glucose_velocity"].between(-2.0, -0.5).astype(int)
-    df["glucose_rising_fast"] = (df["glucose_velocity"] > 2.0).astype(int)
+    df["glucose_dropping_fast"] = (vel < -2.0).astype(int)
+    df["glucose_dropping_moderate"] = vel.between(-2.0, -0.5).astype(int)
+    df["glucose_rising_fast"] = (vel > 2.0).astype(int)
     df["glucose_trend_negative"] = (df["glucose_trend"] < 0).astype(int)
 
     # Momentum
-    df["glucose_momentum"] = df["glucose_velocity"] * df["consecutive_drops"]
+    df["glucose_momentum"] = vel * df["consecutive_drops"]
 
     # Composite risk scores
     df["hypo_risk_score"] = (
@@ -211,11 +282,13 @@ def _add_glucose_features(df: pd.DataFrame) -> pd.DataFrame:
         + df["glucose_moderately_low"] * 2
         + df["glucose_dropping_fast"] * 2
         + df["glucose_dropping_moderate"]
+        + df["extrap_will_hypo"] * 5          # strong signal from extrapolation
     )
     df["hyper_risk_score"] = (
         (g > CAUTION_HIGH).astype(int) * 2
         + df["glucose_rising_fast"] * 2
-        + (df["glucose_velocity"] > 1.0).astype(int)
+        + (vel > 1.0).astype(int)
+        + df["extrap_will_hyper"] * 5         # strong signal from extrapolation
     )
 
     return df

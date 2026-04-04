@@ -44,9 +44,56 @@ class EpisodePredictor:
     def __init__(self, model_path: str):
         if not os.path.exists(model_path):
             raise FileNotFoundError(f"Model not found: {model_path}")
-        self.model = joblib.load(model_path)
+
+        artifact = joblib.load(model_path)
         self.model_path = model_path
-        logger.info("Loaded model from %s", model_path)
+
+        # Two-stage cascade format (iter 8+)
+        if isinstance(artifact, dict) and "stage1" in artifact:
+            self.two_stage = True
+            self.stage1 = artifact["stage1"]
+            self.s1_threshold = artifact.get("s1_threshold", 0.5)
+            self.s2_thresholds = artifact.get("s2_thresholds", {"hypo": 0.5, "hyper": 0.5})
+            self.model = None
+            self.thresholds = None
+            self.s2_mode = artifact.get("s2_mode", "3class")
+
+            if self.s2_mode == "binary_split":
+                # Iter 15+: two binary classifiers; iter 18+: may be ensemble (list)
+                raw_hypo  = artifact["stage2_hypo"]
+                raw_hyper = artifact["stage2_hyper"]
+                # Normalise to list for uniform handling
+                self.stage2_hypo  = raw_hypo  if isinstance(raw_hypo,  list) else [raw_hypo]
+                self.stage2_hyper = raw_hyper if isinstance(raw_hyper, list) else [raw_hyper]
+                self.stage2 = None
+                self.s2_use_s1_proba = artifact.get("s2_use_s1_proba", False)
+                logger.info("Loaded two-stage binary-split model from %s (ensemble=%d)",
+                            model_path, len(self.stage2_hypo))
+            else:
+                # Iter 8-14: single 3-class or 2-class Stage 2
+                self.stage2 = artifact.get("stage2")
+                self.stage2_hypo  = None
+                self.stage2_hyper = None
+                self.s2_use_s1_proba = False
+                logger.info("Loaded two-stage 3-class model from %s", model_path)
+
+        # Single-stage dict format (iter 3-7)
+        elif isinstance(artifact, dict) and "model" in artifact:
+            self.two_stage = False
+            self.model = artifact["model"]
+            self.thresholds = artifact.get("thresholds", {0: 0.5, 1: 0.5, 2: 0.5})
+            self.stage1 = None
+            self.stage2 = None
+            logger.info("Loaded single-stage model (dict format) from %s", model_path)
+
+        # Legacy: raw XGBClassifier
+        else:
+            self.two_stage = False
+            self.model = artifact
+            self.thresholds = {0: 0.5, 1: 0.5, 2: 0.5}
+            self.stage1 = None
+            self.stage2 = None
+            logger.info("Loaded legacy model from %s", model_path)
 
     def predict(
         self,
@@ -90,8 +137,16 @@ class EpisodePredictor:
             logger.warning("No rows available for prediction after feature prep")
             return pd.DataFrame()
 
-        predictions = self.model.predict(X)
-        probabilities = self.model.predict_proba(X)
+        if self.two_stage:
+            predictions, probabilities = self._predict_two_stage(X)
+        else:
+            probabilities = self.model.predict_proba(X)
+            if self.thresholds:
+                thresholds = [self.thresholds.get(i, 0.5) for i in range(3)]
+                scaled = probabilities / np.array(thresholds)
+                predictions = np.argmax(scaled, axis=1)
+            else:
+                predictions = np.argmax(probabilities, axis=1)
 
         results = meta.copy()
         results["prediction"] = predictions
@@ -161,10 +216,11 @@ class EpisodePredictor:
 
     def get_feature_importance(self) -> pd.DataFrame:
         """Return feature importance as a sorted DataFrame."""
-        if not hasattr(self.model, "feature_importances_"):
+        model = self.stage1 if self.two_stage else self.model
+        if model is None or not hasattr(model, "feature_importances_"):
             return pd.DataFrame()
-        fi = self.model.feature_importances_
-        names = getattr(self.model, "feature_names_in_", [f"f{i}" for i in range(len(fi))])
+        fi = model.feature_importances_
+        names = getattr(model, "feature_names_in_", [f"f{i}" for i in range(len(fi))])
         return (
             pd.DataFrame({"feature": names, "importance": fi})
             .sort_values("importance", ascending=False)
@@ -174,6 +230,68 @@ class EpisodePredictor:
     # ─────────────────────────────────────────────
     # Private helpers
     # ─────────────────────────────────────────────
+
+    def _predict_two_stage(self, X: np.ndarray) -> tuple:
+        """Cascade inference: Stage1 (Normal vs Episode) → Stage2 (binary Hypo + binary Hyper)."""
+        proba_s1 = self.stage1.predict_proba(X)[:, 1]  # P(episode)
+        ep_mask = proba_s1 >= self.s1_threshold
+
+        y_pred = np.zeros(len(X), dtype=int)  # Default: Normal
+        prob_normal = 1.0 - proba_s1
+        prob_hypo   = np.zeros(len(X))
+        prob_hyper  = np.zeros(len(X))
+
+        if ep_mask.sum() > 0:
+            if self.s2_mode == "binary_split":
+                # Iter 15+: binary split; iter 18+: ensemble of models (list)
+                t_hypo  = self.s2_thresholds.get("hypo",  0.5)
+                t_hyper = self.s2_thresholds.get("hyper", 0.5)
+                X_ep = X[ep_mask]
+                if self.s2_use_s1_proba:
+                    X_ep = np.hstack([X_ep, proba_s1[ep_mask].reshape(-1, 1)])
+                # Average across ensemble members
+                p_h  = np.mean([m.predict_proba(X_ep)[:, 1] for m in self.stage2_hypo],  axis=0)
+                p_hr = np.mean([m.predict_proba(X_ep)[:, 1] for m in self.stage2_hyper], axis=0)
+
+                ep_preds = np.zeros(ep_mask.sum(), dtype=int)
+                ep_preds[p_hr >= t_hyper] = 2         # Hyper
+                ep_preds[p_h  >= t_hypo]  = 1         # Hypo overrides Hyper
+                y_pred[ep_mask] = ep_preds
+                prob_hypo[ep_mask]  = proba_s1[ep_mask] * p_h
+                prob_hyper[ep_mask] = proba_s1[ep_mask] * p_hr
+
+            else:
+                # Iter 8-14: single 3-class or 2-class Stage 2 (backward compat)
+                proba_s2 = self.stage2.predict_proba(X[ep_mask])
+                n_classes_s2 = proba_s2.shape[1]
+
+                if n_classes_s2 == 3:
+                    t_normal = self.s2_thresholds.get("normal", 0.5)
+                    t_hypo   = self.s2_thresholds.get("hypo",   0.5)
+                    t_hyper  = self.s2_thresholds.get("hyper",  0.5)
+                    scaled = proba_s2 / np.array([t_normal, t_hypo, t_hyper])
+                    s2_pred = np.argmax(scaled, axis=1)
+                    y_pred[ep_mask] = s2_pred
+                    prob_hypo[ep_mask]  = proba_s1[ep_mask] * proba_s2[:, 1]
+                    prob_hyper[ep_mask] = proba_s1[ep_mask] * proba_s2[:, 2]
+                    s2_normal_local = (s2_pred == 0)
+                    global_norm_mask = np.zeros(len(X), dtype=bool)
+                    global_norm_mask[ep_mask] = s2_normal_local
+                    prob_normal[global_norm_mask] = (
+                        proba_s1[global_norm_mask] * proba_s2[s2_normal_local, 0]
+                    )
+                else:
+                    t_hypo  = self.s2_thresholds.get("hypo",  0.5)
+                    t_hyper = self.s2_thresholds.get("hyper", 0.5)
+                    hypo_scaled  = proba_s2[:, 0] / t_hypo
+                    hyper_scaled = proba_s2[:, 1] / t_hyper
+                    s2_pred = np.where(hypo_scaled >= hyper_scaled, 0, 1)
+                    y_pred[ep_mask] = s2_pred + 1
+                    prob_hypo[ep_mask]  = proba_s1[ep_mask] * proba_s2[:, 0]
+                    prob_hyper[ep_mask] = proba_s1[ep_mask] * proba_s2[:, 1]
+
+        probabilities = np.column_stack([prob_normal, prob_hypo, prob_hyper])
+        return y_pred, probabilities
 
     def _load_data(self, data: Union[str, pd.DataFrame], patient_id: str) -> pd.DataFrame:
         """Load and minimally validate input data."""
