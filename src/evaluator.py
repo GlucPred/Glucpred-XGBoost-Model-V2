@@ -34,6 +34,7 @@ def evaluate_model(
     feature_names: Optional[list] = None,
     split_name: str = "evaluation",
     print_report: bool = True,
+    custom_preds: Optional[np.ndarray] = None,
 ) -> dict:
     """
     Evaluate a trained XGBoost model.
@@ -45,11 +46,12 @@ def evaluate_model(
         feature_names: List of feature names for importance display.
         split_name: Label for logging (e.g. 'validation', 'test').
         print_report: Whether to log the classification report.
+        custom_preds: If provided, use these predictions instead of model.predict(X).
 
     Returns:
         dict with all metrics.
     """
-    y_pred = model.predict(X)
+    y_pred = custom_preds if custom_preds is not None else model.predict(X)
     y_proba = model.predict_proba(X)
 
     accuracy = accuracy_score(y, y_pred)

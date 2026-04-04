@@ -35,3 +35,7 @@ Thumbs.db
 # Logs
 *.log
 logs/
+
+# Secrets — NEVER commit
+.env
+scripts/notify.py
