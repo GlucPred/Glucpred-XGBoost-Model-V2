@@ -1,0 +1,27 @@
+{
+  "model": "episode_predictor_focal_v7",
+  "strategy": "direct_3class_focal_loss",
+  "f1_macro": 0.329859,
+  "best_iter": 0,
+  "best_val_f1_xgb": 0.203101,
+  "thresh_f1": 0.329859,
+  "thresholds": [
+    1.5,
+    0.5,
+    0.5
+  ],
+  "class_weights": {
+    "0": 1.0,
+    "1": 15.0,
+    "2": 10.0
+  },
+  "focal_gamma": 2.0,
+  "smote_ratio": 0.25,
+  "rows_per_patient": 5000,
+  "n_features": 124,
+  "n_train": 1805917,
+  "n_val": 310000,
+  "elapsed_s": 544.7,
+  "trained_at": "2026-04-15T00:27:44.164200",
+  "classification_report": "              precision    recall  f1-score   support\n\n   Normal(0)       0.98      1.00      0.99    303605\n     Hypo(1)       0.00      0.00      0.00      2253\n    Hyper(2)       0.00      0.00      0.00      4142\n\n    accuracy                           0.98    310000\n   macro avg       0.33      0.33      0.33    310000\nweighted avg       0.96      0.98      0.97    310000\n"
+}

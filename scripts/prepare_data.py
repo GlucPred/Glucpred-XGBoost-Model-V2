@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--cgmacros-dir", default="data/raw/cgmacros")
     parser.add_argument("--bigideas-dir", default="data/raw/bigideas")
     parser.add_argument("--uci-dir", default="data/raw/uci/Diabetes-Data")
+    parser.add_argument("--aleppo-dir", default="data/raw/aleppo2017")
+    parser.add_argument("--hall-dir", default="data/raw/hall2018")
     parser.add_argument("--output-dir", default="data/processed")
     parser.add_argument("--horizon", type=int, default=10, help="Prediction horizon in minutes")
     parser.add_argument("--skip-features", action="store_true", help="Skip feature engineering (save raw preprocessed)")
@@ -44,11 +46,15 @@ def main():
     cgmacros_dir = args.cgmacros_dir if os.path.isdir(args.cgmacros_dir) else None
     bigideas_dir = args.bigideas_dir if os.path.isdir(args.bigideas_dir) else None
     uci_dir = args.uci_dir if os.path.isdir(args.uci_dir) else None
+    aleppo_dir = args.aleppo_dir if os.path.isdir(args.aleppo_dir) else None
+    hall_dir = args.hall_dir if os.path.isdir(args.hall_dir) else None
 
     df = load_all(
         cgmacros_dir=cgmacros_dir,
         bigideas_dir=bigideas_dir,
         uci_dir=uci_dir,
+        aleppo_dir=aleppo_dir,
+        hall_dir=hall_dir,
     )
     logger.info("Loaded: %d rows, %d patients, %d datasets", len(df), df["patient_id"].nunique(), df["dataset"].nunique())
 
