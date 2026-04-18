@@ -331,6 +331,109 @@ def _load_uci_file(fpath: str) -> pd.DataFrame:
 
 
 # ─────────────────────────────────────────────
+# Aleppo 2017 (JAEB Center / DCCT/EDIC)
+# ─────────────────────────────────────────────
+
+def load_aleppo2017(data_dir: str) -> pd.DataFrame:
+    """
+    Load the Aleppo 2017 T1D CGM dataset.
+    Main file: 'Data Tables/HDeviceCGM.txt'
+    Columns of interest:
+        PtID                          — patient id
+        DeviceDtTmDaysFromEnroll      — days from enrollment (relative date)
+        DeviceTm                      — time of day (HH:MM:SS)
+        RecordType                    — filter == 'CGM'
+        GlucoseValue                  — mg/dL
+    """
+    cgm_path = os.path.join(data_dir, "Data Tables", "HDeviceCGM.txt")
+    if not os.path.isfile(cgm_path):
+        raise FileNotFoundError(f"HDeviceCGM.txt not found in {data_dir}/Data Tables/")
+
+    logger.info("Aleppo 2017: loading %s (large file, using chunked read)", cgm_path)
+    chunks = []
+    for chunk in pd.read_csv(cgm_path, sep="|", low_memory=False, chunksize=500_000):
+        chunk = chunk[chunk["RecordType"] == "CGM"].copy()
+        chunks.append(chunk)
+    df = pd.concat(chunks, ignore_index=True)
+
+    # Keep only CGM rows
+    df = df[df["RecordType"] == "CGM"].copy()
+
+    df["GlucoseValue"] = pd.to_numeric(df["GlucoseValue"], errors="coerce")
+    df["DeviceDtTmDaysFromEnroll"] = pd.to_numeric(df["DeviceDtTmDaysFromEnroll"], errors="coerce")
+
+    # Reconstruct absolute timestamp from a fixed reference epoch
+    # We use 2000-01-01 as anchor so times are relative but internally consistent per patient
+    base = pd.Timestamp("2000-01-01")
+    df["time"] = base + pd.to_timedelta(df["DeviceDtTmDaysFromEnroll"], unit="D")
+    df["time"] = pd.to_datetime(
+        df["time"].dt.strftime("%Y-%m-%d") + " " + df["DeviceTm"].astype(str),
+        errors="coerce",
+    )
+
+    df = df.rename(columns={"GlucoseValue": "glucose", "PtID": "_pt"})
+    df["patient_id"] = "aleppo_" + df["_pt"].astype(str).str.zfill(4)
+
+    for col in ["heart_rate", "steps", "calories", "carbs", "insulin"]:
+        df[col] = np.nan
+
+    df["dataset"] = "aleppo2017"
+    df = df.dropna(subset=["time", "glucose"])
+    df = _clean_glucose(df)
+    df = df.sort_values(["patient_id", "time"]).reset_index(drop=True)
+
+    logger.info(
+        "Aleppo 2017: loaded %d rows from %d patients",
+        len(df), df["patient_id"].nunique(),
+    )
+    return df[UNIFIED_COLUMNS]
+
+
+# ─────────────────────────────────────────────
+# Hall 2018 (PLOS Biology)
+# ─────────────────────────────────────────────
+
+def load_hall2018(data_dir: str) -> pd.DataFrame:
+    """
+    Load the Hall 2018 CGM dataset.
+    Main file: hall2018_cgm.csv
+    Columns: DisplayTime, GlucoseValue, subjectId
+    """
+    csv_path = os.path.join(data_dir, "hall2018_cgm.csv")
+    if not os.path.isfile(csv_path):
+        # Try zip
+        zip_path = os.path.join(data_dir, "hall2018_cgm.zip")
+        if os.path.isfile(zip_path):
+            import zipfile
+            with zipfile.ZipFile(zip_path, "r") as z:
+                z.extractall(data_dir)
+        else:
+            raise FileNotFoundError(f"hall2018_cgm.csv not found in {data_dir}")
+
+    logger.info("Hall 2018: loading %s", csv_path)
+    df = pd.read_csv(csv_path, sep="\t", low_memory=False)
+
+    df = df.rename(columns={"DisplayTime": "time", "GlucoseValue": "glucose", "subjectId": "_sub"})
+    df["time"] = pd.to_datetime(df["time"], errors="coerce")
+    df["glucose"] = pd.to_numeric(df["glucose"], errors="coerce")
+    df["patient_id"] = "hall_" + df["_sub"].astype(str)
+
+    for col in ["heart_rate", "steps", "calories", "carbs", "insulin"]:
+        df[col] = np.nan
+
+    df["dataset"] = "hall2018"
+    df = df.dropna(subset=["time", "glucose"])
+    df = _clean_glucose(df)
+    df = df.sort_values(["patient_id", "time"]).reset_index(drop=True)
+
+    logger.info(
+        "Hall 2018: loaded %d rows from %d patients",
+        len(df), df["patient_id"].nunique(),
+    )
+    return df[UNIFIED_COLUMNS]
+
+
+# ─────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────
 
@@ -399,6 +502,8 @@ def load_all(
     cgmacros_dir: str = None,
     bigideas_dir: str = None,
     uci_dir: str = None,
+    aleppo_dir: str = None,
+    hall_dir: str = None,
 ) -> pd.DataFrame:
     """
     Load all available datasets and return a combined DataFrame.
@@ -410,6 +515,8 @@ def load_all(
         (cgmacros_dir, load_cgmacros, "CGMacros"),
         (bigideas_dir, load_bigideas, "BIG IDEAs"),
         (uci_dir, load_uci, "UCI"),
+        (aleppo_dir, load_aleppo2017, "Aleppo 2017"),
+        (hall_dir, load_hall2018, "Hall 2018"),
     ]
 
     for data_dir, loader_fn, name in loaders:

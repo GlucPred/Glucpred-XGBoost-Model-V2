@@ -786,7 +786,8 @@ def _apply_smote(X: np.ndarray, y: np.ndarray, smote_ratio: float = 0.10) -> tup
     logger.info("After SMOTE: %s", dict(zip(unique2.tolist(), counts2.tolist())))
     return X_res, y_res
 
-
+
+
 def _optimize_thresholds(model, X_val: np.ndarray, y_val: np.ndarray) -> tuple:
     """
     Find per-class probability thresholds that maximize F1-macro on validation set.
@@ -1054,15 +1055,38 @@ def main():
 
     logger.info("Loading processed data from %s", processed_path)
     if str(processed_path).endswith(".parquet"):
-        df = pd.read_parquet(processed_path)
+        import pyarrow.parquet as pq
+        pf = pq.ParquetFile(processed_path)
+        # Check if features already computed (skip re-engineering)
+        schema_names = pf.schema_arrow.names
+        if "target" in schema_names and "is_predictive" in schema_names and "glucose_velocity" in schema_names:
+            logger.info("Features already present in parquet — loading directly (skipping re-engineering)")
+            # Sample to fit in RAM: use only predictive rows, read in chunks
+            import pyarrow as pa
+            chunks = []
+            for batch in pf.iter_batches(batch_size=500_000, columns=schema_names):
+                tbl = batch.to_pandas()
+                tbl = tbl[tbl["is_predictive"] == 1]
+                chunks.append(tbl)
+                del tbl
+            df = pd.concat(chunks, ignore_index=True)
+            del chunks
+            import gc; gc.collect()
+            logger.info("Loaded %d predictive rows, %d patients", len(df), df["patient_id"].nunique())
+        else:
+            df = pd.read_parquet(processed_path)
+            logger.info("Creating features...")
+            df = create_features(df)
+            logger.info("Creating targets (horizon=%d min)...", args.horizon)
+            df = create_targets(df, horizon_minutes=args.horizon)
     else:
         df = pd.read_csv(processed_path, parse_dates=["time"])
+        logger.info("Creating features...")
+        df = create_features(df)
 
-    logger.info("Creating features...")
-    df = create_features(df)
-
-    logger.info("Creating targets (horizon=%d min)...", args.horizon)
-    df = create_targets(df, horizon_minutes=args.horizon)
+    if "target" not in df.columns:
+        logger.info("Creating targets (horizon=%d min)...", args.horizon)
+        df = create_targets(df, horizon_minutes=args.horizon)
 
     if args.cv:
         train_with_cv(df, horizon_minutes=args.horizon, output_dir=args.output_dir)
